@@ -193,6 +193,7 @@ struct SMConfiguration: Codable, Equatable {
     var clickInterval = 0.3
     var showTrail = true
     var gesturesEnabled: Bool?
+    var rightGestureIgnoredApplications: [String]?
     var sideButtonsEnabled: Bool?
     var trailWidth: Double?
     var trailColorHex: String?
@@ -212,9 +213,15 @@ struct SMConfiguration: Codable, Equatable {
     var resolvedGestureLabelBackgroundColorHex: String { gestureLabelBackgroundColorHex ?? "000000B8" }
     var resolvedGestureLabelPosition: SMGestureLabelPosition { gestureLabelPosition ?? .center }
 
+    func ignoresRightGestures(in app: String) -> Bool {
+        rightGestureIgnoredApplications?.contains(app) == true
+    }
+
     func validated() throws -> Self {
+        let ignoredApplications = rightGestureIgnoredApplications ?? []
         guard version == 1, (4...100).contains(trailThreshold), (0.15...2).contains(holdDelay),
               (0.15...1).contains(clickInterval), rules.count <= 1000,
+              !ignoredApplications.contains(""), Set(ignoredApplications).count == ignoredApplications.count,
               (1...20).contains(resolvedTrailWidth),
               Self.isValidColorHex(resolvedTrailColorHex),
               (10...48).contains(resolvedGestureLabelFontSize),

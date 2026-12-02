@@ -8,6 +8,7 @@ final class SMTrailOverlay {
         points: [CGPoint],
         width: Double,
         colorHex: String,
+        isMatched: Bool,
         showTrail: Bool,
         label: String?,
         labelFontSize: Double,
@@ -30,7 +31,8 @@ final class SMTrailOverlay {
         guard let view = window.contentView as? SMTrailView else { return }
         view.points = points.map { CGPoint(x: $0.x - bounds.minX, y: bounds.maxY - $0.y) }
         view.lineWidth = width
-        view.color = NSColor(smHex: colorHex) ?? .controlAccentColor.withAlphaComponent(0.85)
+        let matchedColor = NSColor(smHex: colorHex) ?? .controlAccentColor.withAlphaComponent(0.85)
+        view.color = isMatched ? matchedColor : NSColor.gray.withAlphaComponent(matchedColor.alphaComponent)
         view.showsTrail = showTrail
         view.label = label
         view.labelFontSize = labelFontSize

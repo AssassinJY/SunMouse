@@ -23,6 +23,7 @@ struct SMRulesView: View {
     @State private var captureActive = false
     @State private var captureMessage: String?
     @State private var showOptions = false
+    @State private var showRightGestureIgnoredApplications = false
     @State private var showTrailAppearance = false
     @State private var showRestoreConfirmation = false
     private var rules: [SMRule] { store.configuration.rules.filter { ($0.trigger.button >= 3) == sideButtons } }
@@ -35,6 +36,7 @@ struct SMRulesView: View {
             saveRule(updated)
         } }
         .sheet(isPresented: $showTrailAppearance) { trailAppearanceSheet }
+        .sheet(isPresented: $showRightGestureIgnoredApplications) { rightGestureIgnoredApplicationsSheet }
         .onDisappear { if sideButtons { recorder.stop() } }
     }
 
@@ -186,10 +188,14 @@ struct SMRulesView: View {
 
     private var gestureBody: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Toggle("启用手势", isOn: Binding(
-                get: { store.configuration.resolvedGesturesEnabled },
-                set: { store.configuration.gesturesEnabled = $0 }
-            ))
+            HStack {
+                Toggle("启用手势", isOn: Binding(
+                    get: { store.configuration.resolvedGesturesEnabled },
+                    set: { store.configuration.gesturesEnabled = $0 }
+                ))
+                Spacer()
+                Button("右键手势忽略名单…") { showRightGestureIgnoredApplications = true }
+            }
             HStack {
                 Text("右键轨迹、右键滚轮与右键／中键单击。")
                     .foregroundStyle(.secondary)
@@ -230,6 +236,58 @@ struct SMRulesView: View {
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 14)
+    }
+
+    private var rightGestureIgnoredApplicationsSheet: some View {
+        let applications = store.configuration.rightGestureIgnoredApplications ?? []
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("右键手势忽略名单").font(.title2.bold())
+            Text("在名单中的应用处于前台时，所有涉及右键的手势规则均会跳过。")
+                .foregroundStyle(.secondary)
+
+            if applications.isEmpty {
+                Text("尚未添加应用")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, minHeight: 120)
+            } else {
+                List {
+                    ForEach(applications, id: \.self) { app in
+                        HStack {
+                            VStack(alignment: .leading) {
+                                if let installedApp = try? readInstalledApp(bundleIdentifier: app) {
+                                    Text(installedApp.bundleName)
+                                }
+                                Text(app).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("移除") {
+                                let remaining = applications.filter { $0 != app }
+                                store.configuration.rightGestureIgnoredApplications = remaining.isEmpty ? nil : remaining
+                            }
+                            .accessibilityLabel("移除 \(app)")
+                        }
+                    }
+                }
+                .listStyle(.inset)
+                .frame(height: 180)
+            }
+
+            if let error = store.lastError {
+                Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+            }
+
+            HStack {
+                Button("添加应用…") {
+                    let updated = chooseApplicationIDs(addingTo: applications)
+                    if updated != applications { store.configuration.rightGestureIgnoredApplications = updated }
+                }
+                Spacer()
+                Button("完成") { showRightGestureIgnoredApplications = false }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(22)
+        .frame(width: 480)
     }
 
     private func gestureRuleRow(_ rule: SMRule) -> some View {
@@ -295,7 +353,7 @@ struct SMRulesView: View {
             Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 14) {
                 GridRow {
                     Toggle("显示轨迹", isOn: $store.configuration.showTrail)
-                    ColorPicker("轨迹颜色", selection: trailColor, supportsOpacity: true)
+                    ColorPicker("匹配时的轨迹颜色", selection: trailColor, supportsOpacity: true)
                 }
                 GridRow {
                     Toggle("显示标签", isOn: showGestureLabel)
@@ -637,9 +695,7 @@ struct SMRuleEditor: View {
         }
     }
     private func chooseApps() {
-        let panel = NSOpenPanel(); panel.allowsMultipleSelection = true; panel.allowedContentTypes = [.applicationBundle]; panel.directoryURL = URL(fileURLWithPath: "/Applications")
-        guard panel.runModal() == .OK else { return }
-        for url in panel.urls { if let id = Bundle(url: url)?.bundleIdentifier, !rule.filter.applications.contains(id) { rule.filter.applications.append(id) } }
+        rule.filter.applications = chooseApplicationIDs(addingTo: rule.filter.applications)
     }
     private func startRecording() {
         stopRecording(); recording = true
@@ -663,6 +719,21 @@ struct SMRuleEditor: View {
             save(rule); dismiss()
         } catch { self.error = error.localizedDescription }
     }
+}
+
+private func chooseApplicationIDs(addingTo applications: [String]) -> [String] {
+    let panel = NSOpenPanel()
+    panel.allowsMultipleSelection = true
+    panel.canChooseDirectories = false
+    panel.allowedContentTypes = [.applicationBundle]
+    panel.directoryURL = URL(fileURLWithPath: "/Applications")
+    guard panel.runModal() == .OK else { return applications }
+
+    var updated = applications
+    for url in panel.urls {
+        if let id = Bundle(url: url)?.bundleIdentifier, !updated.contains(id) { updated.append(id) }
+    }
+    return updated
 }
 
 private struct SMShortcutLabel: View {

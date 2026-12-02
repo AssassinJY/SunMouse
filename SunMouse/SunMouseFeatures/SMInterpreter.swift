@@ -19,7 +19,7 @@ enum SMEffect {
     case action(SMRule, String)
     case continuous(SMAction, Int32, CGPoint, Int) // phase: 1 began, 2 changed, 4 ended, 8 cancelled
     case wheel(SMAction, SMInput)
-    case trail(Int32, [CGPoint], String?)
+    case trail(Int32, [CGPoint], matchedLabel: String?)
     case hideTrail(Int32)
 }
 struct SMDecision { var consume = false; var effects: [SMEffect] = [] }
@@ -42,6 +42,7 @@ final class SMInterpreter {
         var position: CGPoint
         var lastEventPoint: CGPoint
         var points: [CGPoint] = []
+        var hasTrailPreview = false
         var continuous: SMAction?
         var lastWheel = -Double.infinity
         var firedWheels = Set<UUID>()
@@ -54,10 +55,13 @@ final class SMInterpreter {
     }
     private var sessions: [Key: Session] = [:]
     var activeCount: Int { sessions.count }
-    private func eligible(_ config: SMConfiguration, app: String) -> [SMRule] {
+    private func eligible(_ config: SMConfiguration, app: String, ignoresRightGestures: Bool) -> [SMRule] {
         config.rules.enumerated().filter {
-            $0.element.enabled && $0.element.filter.matches(app)
-                && ($0.element.trigger.button >= 3 ? config.resolvedSideButtonsEnabled : config.resolvedGesturesEnabled)
+            let rule = $0.element
+            let trigger = rule.trigger
+            return rule.enabled && rule.filter.matches(app)
+                && (trigger.button >= 3 ? config.resolvedSideButtonsEnabled : config.resolvedGesturesEnabled)
+                && (!ignoresRightGestures || (trigger.button != 1 && !trigger.held.contains { $0.button == 1 }))
         }
             .sorted { a, b in
                 a.element.filter.priority == b.element.filter.priority ? a.offset < b.offset : a.element.filter.priority > b.element.filter.priority
@@ -71,6 +75,16 @@ final class SMInterpreter {
     private func first(_ session: Session, device: Int32, kind: SMTrigger.Kind) -> SMRule? {
         session.rules.first { matches($0, session: session, device: device, kind: kind) }
     }
+    private func matchedTrail(_ session: Session, device: Int32) -> SMRule? {
+        session.rules.first {
+            $0.trigger.path == session.path && matches($0, session: session, device: device, kind: .trail)
+        }
+    }
+    private func hideTrailPreview(_ session: Session, into result: inout SMDecision) {
+        guard session.hasTrailPreview else { return }
+        session.hasTrailPreview = false
+        result.effects.append(.hideTrail(session.down.device))
+    }
     private func claimPrefixes(_ rule: SMRule, device: Int32) {
         for h in rule.trigger.held { sessions[Key(device: device, button: h.button)]?.consumed = true }
     }
@@ -79,14 +93,17 @@ final class SMInterpreter {
         let key = Key(device: input.device, button: input.button)
         switch input.kind {
         case .down:
+            let ignoresRightGestures = configuration.ignoresRightGestures(in: input.app)
             if let s = sessions[key], !s.pressed, let at = s.releasedAt,
-               input.time - at <= s.config.clickInterval, input.app == s.down.app, input.modifiers == s.down.modifiers {
+               input.time - at <= s.config.clickInterval, input.app == s.down.app, input.modifiers == s.down.modifiers,
+               input.button != 1 || !ignoresRightGestures {
                 s.count += 1; s.pressed = true; s.releasedAt = nil; s.down.time = input.time
                 s.buffer.append(input); s.anchor = input.point; s.position = input.point; s.lastEventPoint = input.point
+                s.points = [input.point]
                 result.consume = true; return result
             }
             if let s = sessions.removeValue(forKey: key) { finishClick(s, key: key, into: &result) }
-            let rules = eligible(configuration, app: input.app)
+            let rules = eligible(configuration, app: input.app, ignoresRightGestures: ignoresRightGestures)
             let relevant = rules.filter { r in
                 (r.trigger.button == input.button && r.trigger.modifiers == input.modifiers && r.trigger.held.allSatisfy { h in
                     let s = sessions[Key(device: input.device, button: h.button)]
@@ -107,12 +124,13 @@ final class SMInterpreter {
             s.buffer.append(input)
             if let action = s.continuous { result.effects.append(.continuous(action, input.device, .zero, 4)) }
             if !s.path.isEmpty {
-                if let rule = s.rules.first(where: { matches($0, session: s, device: input.device, kind: .trail) && $0.trigger.path == s.path }) {
+                if let rule = matchedTrail(s, device: input.device) {
                     result.effects.append(.action(rule, s.down.app)); claimPrefixes(rule, device: input.device)
                 }
                 s.consumed = true
             }
             result.effects.append(.hideTrail(input.device))
+            s.hasTrailPreview = false
             let expectsMore = !s.consumed && s.rules.contains { r in
                 (r.trigger.button == input.button && r.trigger.clicks > s.count) || r.trigger.held.contains { $0.button == input.button && $0.clicks > s.count }
             }
@@ -129,6 +147,7 @@ final class SMInterpreter {
                     result.effects.append(.continuous(action, input.device, CGPoint(x: input.dx, y: input.dy), 2)); continue
                 }
                 if s.consumed && s.path.isEmpty { continue }
+                let previousPosition = s.position
                 if input.original != nil {
                     let eventDX = input.point.x - s.lastEventPoint.x
                     let eventDY = input.point.y - s.lastEventPoint.y
@@ -145,20 +164,27 @@ final class SMInterpreter {
                     s.position = input.point
                 }
                 let dx = s.position.x - s.anchor.x, dy = s.position.y - s.anchor.y
-                guard hypot(dx, dy) >= s.config.trailThreshold else { continue }
+                guard hypot(dx, dy) >= s.config.trailThreshold else {
+                    if s.path.isEmpty, s.config.showTrail, s.position != previousPosition,
+                       first(s, device: k.device, kind: .trail) != nil,
+                       first(s, device: k.device, kind: .drag) == nil {
+                        s.hasTrailPreview = true
+                        result.effects.append(.trail(input.device, [s.anchor, s.position], matchedLabel: nil))
+                    }
+                    continue
+                }
                 if let rule = first(s, device: k.device, kind: .drag) {
                     s.continuous = rule.action; s.consumed = true; claimPrefixes(rule, device: k.device)
                     result.effects.append(.continuous(rule.action, input.device, CGPoint(x: dx, y: dy), 1))
-                } else if s.rules.contains(where: { matches($0, session: s, device: k.device, kind: .trail) }) {
+                } else if first(s, device: k.device, kind: .trail) != nil {
                     let direction = abs(dx) > abs(dy) ? (dx > 0 ? "R" : "L") : (dy > 0 ? "D" : "U")
                     if s.path.last.map(String.init) != direction, s.path.count < 32 { s.path += direction }
                     s.anchor = s.position; s.points.append(s.position)
                     if s.points.count > 512 { s.points.removeFirst(s.points.count - 512) }
+                    s.hasTrailPreview = false
                     if s.config.showTrail || s.config.resolvedShowGestureLabel {
-                        let label = s.rules.first {
-                            matches($0, session: s, device: k.device, kind: .trail) && $0.trigger.path == s.path
-                        }?.displayName
-                        result.effects.append(.trail(input.device, s.points, label))
+                        let label = matchedTrail(s, device: k.device)?.displayName
+                        result.effects.append(.trail(input.device, s.points, matchedLabel: label))
                     }
                 } else {
                     // No drag action applies: restore the native down stream and stop intercepting the drag.
@@ -174,6 +200,7 @@ final class SMInterpreter {
                 guard input.dy != 0 else { continue }
                 let kind: SMTrigger.Kind = (input.physicalWheelSign ?? (input.dy > 0 ? 1 : -1)) > 0 ? .wheelUp : .wheelDown
                 guard let rule = first(s, device: k.device, kind: kind) else { continue }
+                hideTrailPreview(s, into: &result)
                 s.wheelMode = true; s.consumed = true; result.consume = true; claimPrefixes(rule, device: k.device)
                 if rule.action.kind.rawValue.hasPrefix("wheel") {
                     result.effects.append(.wheel(rule.action, input)); return result
@@ -190,6 +217,7 @@ final class SMInterpreter {
         for (key, s) in Array(sessions) {
             if s.pressed && !s.consumed && s.path.isEmpty && !s.nativeDrag && time - s.down.time >= s.config.holdDelay,
                let rule = first(s, device: key.device, kind: .hold) {
+                hideTrailPreview(s, into: &result)
                 s.consumed = true; claimPrefixes(rule, device: key.device); result.effects.append(.action(rule, s.down.app))
             }
             if let at = s.releasedAt, time - at >= s.config.clickInterval {

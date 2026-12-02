@@ -154,7 +154,7 @@ final class SMRuntime {
                     reverseDirection: true,
                     smoothedZoom: action.kind == .wheelZoom ? SMActionExecutor.sideButtonZoomSmoothing : nil
                 )
-            case let .trail(device, points, label):
+            case let .trail(device, points, matchedLabel):
                 let configuration = SMRuleStore.shared.snapshot()
                 DispatchQueue.main.async {
                     SMTrailOverlay.shared.show(
@@ -162,8 +162,9 @@ final class SMRuntime {
                         points: points,
                         width: configuration.resolvedTrailWidth,
                         colorHex: configuration.resolvedTrailColorHex,
+                        isMatched: matchedLabel != nil,
                         showTrail: configuration.showTrail,
-                        label: configuration.resolvedShowGestureLabel ? label : nil,
+                        label: configuration.resolvedShowGestureLabel ? matchedLabel : nil,
                         labelFontSize: configuration.resolvedGestureLabelFontSize,
                         labelColorHex: configuration.resolvedGestureLabelColorHex,
                         labelBackgroundColorHex: configuration.resolvedGestureLabelBackgroundColorHex,

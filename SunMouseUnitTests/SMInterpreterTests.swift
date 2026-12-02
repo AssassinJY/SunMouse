@@ -80,6 +80,66 @@ final class SMInterpreterTests: XCTestCase {
         var r = rule(.click); r.filter = SMAppFilter(mode: .except, applications: ["browser"])
         XCTAssertFalse(SMInterpreter().process(input(.down), configuration: config([r])).consume)
     }
+    func testGlobalRightGestureExclusionOverridesRuleFilters() {
+        var specific = rule(.trail)
+        specific.filter = SMAppFilter(mode: .only, applications: ["browser"])
+        var c = config([specific, rule(.trail)])
+        c.rightGestureIgnoredApplications = ["browser"]
+        let e = SMInterpreter()
+
+        XCTAssertFalse(e.process(input(.down), configuration: c).consume)
+        XCTAssertFalse(e.process(input(.move, time: 0.1, x: 40), configuration: c).consume)
+        XCTAssertFalse(e.process(input(.up, time: 0.2), configuration: c).consume)
+        XCTAssertEqual(e.activeCount, 0)
+
+        XCTAssertTrue(e.process(input(.down, time: 0.3, app: "editor"), configuration: c).consume)
+        _ = e.process(input(.move, time: 0.4, x: 40, app: "editor"), configuration: c)
+        XCTAssertEqual(actions(e.process(input(.up, time: 0.5, x: 40, app: "editor"), configuration: c)).map(\.id), [c.rules[1].id])
+    }
+
+    func testGlobalRightGestureExclusionAllowsIndependentMiddleAndSideButtons() {
+        let middle = rule(.click, button: 2), side = rule(.click, button: 3)
+        var chord = rule(.click, button: 3)
+        chord.trigger.held = [.init(button: 1)]
+        var c = config([chord, middle, side])
+        c.rightGestureIgnoredApplications = ["browser"]
+        let e = SMInterpreter()
+
+        XCTAssertFalse(e.process(input(.down), configuration: c).consume)
+        for standalone in [middle, side] {
+            let button = standalone.trigger.button
+            XCTAssertTrue(e.process(input(.down, button: button), configuration: c).consume)
+            XCTAssertEqual(actions(e.process(input(.up, button: button, time: 0.1), configuration: c)).map(\.id), [standalone.id])
+        }
+        XCTAssertFalse(e.process(input(.up, time: 0.2), configuration: c).consume)
+    }
+
+    func testGlobalRightGestureExclusionPersistsAndDefaultsToEmptyForOlderConfigurations() throws {
+        let encoder = JSONEncoder(), decoder = JSONDecoder()
+        var c = config([])
+        let older = try decoder.decode(SMConfiguration.self, from: encoder.encode(c))
+        XCTAssertFalse(older.ignoresRightGestures(in: "browser"))
+
+        c.rightGestureIgnoredApplications = ["browser"]
+        let updated = try decoder.decode(SMConfiguration.self, from: encoder.encode(c)).validated()
+        XCTAssertTrue(updated.ignoresRightGestures(in: "browser"))
+        XCTAssertFalse(updated.ignoresRightGestures(in: "editor"))
+    }
+
+    func testNewlyIgnoredRightClickDoesNotJoinPendingClickSequence() {
+        let single = rule(.click), double = rule(.click, clicks: 2)
+        var c = config([single, double])
+        let e = SMInterpreter()
+        _ = e.process(input(.down), configuration: c)
+        _ = e.process(input(.up, time: 0.05), configuration: c)
+
+        c.rightGestureIgnoredApplications = ["browser"]
+        let down = e.process(input(.down, time: 0.1), configuration: c)
+        XCTAssertFalse(down.consume)
+        XCTAssertEqual(actions(down).map(\.id), [single.id])
+        XCTAssertFalse(e.process(input(.up, time: 0.15), configuration: c).consume)
+    }
+
     func testClickWaitsForRelease() {
         let e = SMInterpreter(), c = config([rule(.click)])
         XCTAssertTrue(e.process(input(.down), configuration: c).consume)
@@ -126,6 +186,61 @@ final class SMInterpreterTests: XCTestCase {
 
         XCTAssertEqual(trailLabels(e.process(input(.move, time: 0.1, x: 40), configuration: c)), ["向右操作"])
     }
+    func testTrailMatchUpdatesFromInitialMovementThroughDirectionChanges() {
+        var right = rule(.trail, path: "R")
+        right.name = "向右操作"
+        var longer = rule(.trail, path: "RUD")
+        longer.name = "三段操作"
+        var c = config([right, longer])
+        c.showGestureLabel = false
+        let e = SMInterpreter()
+        _ = e.process(input(.down), configuration: c)
+
+        let preview = e.process(input(.move, time: 0.05, x: 10), configuration: c)
+        XCTAssertTrue(preview.effects.contains {
+            if case let .trail(_, points, label) = $0 {
+                return label == nil && points == [.zero, CGPoint(x: 10, y: 0)]
+            }
+            return false
+        })
+        XCTAssertEqual(trailLabels(e.process(input(.move, time: 0.1, x: 40), configuration: c)), [right.name])
+
+        let unmatched = e.process(input(.move, time: 0.2, x: 40, y: -40), configuration: c)
+        XCTAssertTrue(unmatched.effects.contains {
+            if case .trail(_, _, matchedLabel: nil) = $0 { return true }
+            return false
+        })
+        XCTAssertEqual(trailLabels(e.process(input(.move, time: 0.3, x: 40), configuration: c)), [longer.name])
+        XCTAssertEqual(actions(e.process(input(.up, time: 0.4, x: 40), configuration: c)).map(\.id), [longer.id])
+    }
+
+    func testWheelGestureDismissesInitialTrailPreview() {
+        let e = SMInterpreter(), c = config([rule(.trail), rule(.wheelUp)])
+        _ = e.process(input(.down), configuration: c)
+        let preview = e.process(input(.move, time: 0.05, x: 10), configuration: c)
+        XCTAssertTrue(preview.effects.contains { if case .trail = $0 { return true }; return false })
+
+        let wheel = e.process(input(.wheel, time: 0.1, dy: 1), configuration: c)
+        XCTAssertTrue(wheel.effects.contains { if case .hideTrail = $0 { return true }; return false })
+        XCTAssertEqual(actions(wheel).map(\.id), [c.rules[1].id])
+    }
+
+    func testDoubleClickTrailKeepsPreviewOriginWhenMatched() {
+        let e = SMInterpreter(), c = config([rule(.trail, clicks: 2)])
+        _ = e.process(input(.down), configuration: c)
+        _ = e.process(input(.up, time: 0.05), configuration: c)
+        _ = e.process(input(.down, time: 0.1, x: 50), configuration: c)
+        _ = e.process(input(.move, time: 0.15, x: 60), configuration: c)
+
+        let matched = e.process(input(.move, time: 0.2, x: 90), configuration: c)
+        XCTAssertTrue(matched.effects.contains {
+            if case let .trail(_, points, label) = $0 {
+                return label != nil && points == [CGPoint(x: 50, y: 0), CGPoint(x: 90, y: 0)]
+            }
+            return false
+        })
+    }
+
     func testTrailUsesRuleNameInsteadOfActionLabel() {
         var trail = rule(.trail, path: "R")
         trail.name = "复制"
